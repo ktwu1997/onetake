@@ -63,7 +63,7 @@ breathing in place stays local — that rule (§7b of references/product-demo.md
 Writes <out>.render.json next to the film (fps, scale, shutter, samples, workers, frames, captures, cut frames,
 seconds); verify_promo.py reads it to know whether fast moves were rendered with blur.
 """
-import argparse, asyncio, base64, bisect, io, json, math, multiprocessing, os, shutil, subprocess, sys, time
+import argparse, asyncio, base64, bisect, io, json, math, multiprocessing, os, stat, subprocess, sys, time
 from concurrent.futures import ProcessPoolExecutor, wait, FIRST_EXCEPTION
 import numpy as np
 from PIL import Image
@@ -289,6 +289,8 @@ async def _work(j):
             t = f / fps; path = f"{fr}/{f:05d}.png"
             if os.path.exists(j["abort"]):       # another worker hit a CompError: close the browser and leave
                 break
+            if os.path.islink(path):
+                raise RuntimeError(f"Move '{path}' before rendering. The frame path is a symbolic link.")
             if j.get("resume") and os.path.exists(path):
                 continue
             if done and j.get("recycle") and done % j["recycle"] == 0:
@@ -370,6 +372,25 @@ def plate_zooms(zoom, hz, rng, margin=1.004):
     return [s / hz for s in starts], [float(math.exp(lz[x:y].min()) / margin) for x, y in zip(bounds, bounds[1:])]
 
 
+def clear_frames(fr, cache, N):
+    """Remove regular files for the requested frame indices and prune empty directories."""
+    if os.path.islink(fr) or os.path.islink(cache):
+        return
+    if os.path.isdir(fr):
+        for i in range(N):
+            path = os.path.join(fr, f"{i:05d}.png")
+            try:
+                if stat.S_ISREG(os.lstat(path).st_mode):
+                    os.unlink(path)
+            except FileNotFoundError:
+                pass
+    for directory in (fr, cache):
+        try:
+            os.rmdir(directory)
+        except OSError:
+            pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("comp", nargs="?"); ap.add_argument("--out", default="draft.mp4")
@@ -404,10 +425,16 @@ def main():
         a.fps, a.scale = 60, 2
     if a.workers is None:
         a.workers = auto_workers(a.final)
-    comp = os.path.abspath(a.comp); out = os.path.abspath(a.out); fr = os.path.join(os.path.dirname(out), "_frames")
-    if not a.resume:
-        shutil.rmtree(fr, ignore_errors=True)
-    os.makedirs(fr, exist_ok=True)
+    comp = os.path.abspath(a.comp); out = os.path.abspath(a.out)
+    cache = out + ".frames"
+    fr = os.path.join(cache, "_frames")
+    for directory in (cache, fr):
+        try:
+            mode = os.lstat(directory).st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(mode):
+            raise SystemExit(f"Move '{directory}' before rendering. The frame cache path must be a directory.")
     zhz = 240
     info = asyncio.run(page_info(comp, a.width or 1920, a.height or 1080, a.gpu, a.dur, zhz if a.plate else 0, a.fps))
     # the comp says its own size: a 1440×1080 insert rendered at the 1920 default came out letterboxed
@@ -416,6 +443,9 @@ def main():
         if a.plate: info = asyncio.run(page_info(comp, a.width, a.height, a.gpu, a.dur, zhz, a.fps))
     a.width, a.height = a.width or 1920, a.height or 1080
     dur = a.dur or info["dur"] or 15; N = int(round(dur * a.fps)); nw = max(1, min(a.workers, N))
+    if not a.resume:
+        clear_frames(fr, cache, N)
+    os.makedirs(fr, exist_ok=True)
     plate = None
     if a.plate:
         if not info["plate"]: ap.error("--plate needs a page with ST.plateMode and window.__cam(t) or window.cam(t)")
@@ -466,15 +496,25 @@ def main():
     film = out
     if bad:
         out = os.path.splitext(out)[0] + ".FAILED.mp4"
-    cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", str(a.fps), "-i", f"{fr}/%05d.png"]
+    # Escape only the directory so image2 still expands the frame number.
+    frame_pattern = fr.replace("%", "%%") + "/%05d.png"
+    cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", str(a.fps), "-pattern_type", "sequence", "-i", frame_pattern]
     if a.sfx: cmd += ["-i", os.path.abspath(a.sfx)]
+    cmd += ["-frames:v", str(N)]
     # BT.709 matrix + tags: untagged HD is decoded as 709, so ffmpeg's default 601 conversion shifted every colour (#C02020 played as #CD2F1D).
     # setparams, not -color_* flags: on ffmpeg 8 the frame's own unknown properties override the output flags
     cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"]
     cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", str(a.crf), "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "5.2", "-movflags", "+faststart"]
     if a.sfx: cmd += ["-af", "apad", "-c:a", "aac", "-b:a", "256k", "-shortest"]   # apad: a short mix ends in silence, the film keeps its end card
     subprocess.run(cmd + [out], check=True)
-    if not a.keep_frames: shutil.rmtree(fr, ignore_errors=True)
+    # At the fixed output frame rate, the duration is determined by the number of H.264 frame packets.
+    packets = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+                              "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", out],
+                             check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+    if packets != str(N):
+        raise SystemExit(f"Expected {N} video frames at {a.fps} fps, encoded {packets or 'none'}.")
+    if not a.keep_frames:
+        clear_frames(fr, cache, N)
     meta = {"comp": comp, "fps": a.fps, "scale": a.scale, "size": [a.width * a.scale, a.height * a.scale], "shutter": a.shutter if a.shutter > 0 else 0,
             "samples": ("adaptive" if adaptive else max(2, a.samples)) if a.shutter > 0 else 1}
     if adaptive:
